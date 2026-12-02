@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { npubEncode } from 'libp2r2p/nip19'
-import { profileDetails, profileName } from '../src/helpers/profile-presentation.js'
+import { encodeNpub, profileDetails, profileName } from '../src/helpers/profile-presentation.js'
 
 test('profile metadata prefers name and preserves a full shareable identity', () => {
   const pubkey = 'a'.repeat(64)
@@ -35,4 +35,14 @@ test('ordering names ignore non-text metadata and retain the existing name prior
   assert.equal(profileName({ name: 42, display_name: '  Display  ' }), 'Display')
   assert.equal(profileName({ name: {}, display_name: [] }), '')
   assert.equal(profileName({ name: '  User  ', display_name: 'Display' }), 'User')
+})
+
+test('encodeNpub normalizes hex case, matches npubEncode and returns empty for non-strings', () => {
+  const lower = 'c'.repeat(64)
+  const expected = npubEncode(lower)
+  assert.equal(encodeNpub(lower), expected)
+  assert.equal(encodeNpub(lower.toUpperCase()), expected)
+  assert.equal(encodeNpub(lower), expected)
+  assert.equal(encodeNpub(null), '')
+  assert.equal(encodeNpub(undefined), '')
 })

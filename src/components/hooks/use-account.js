@@ -8,14 +8,13 @@ import { createPrivateChats } from '#services/private-chats.js'
 import { createReadState, createUnreadCounter, selectReadStatePeers } from '#services/read-state.js'
 import { privateChatDiagnostic } from '#services/private-chat-diagnostics.js'
 import { demoPeople, demoEnabled } from '#services/demo.js'
-import { npubEncode } from 'libp2r2p/nip19'
 import { onOnline } from 'libp2r2p/network'
 import { useGlobalStore, useMemo, useStore, useTask } from '#f'
 import { createSelfChat, createChat } from '#services/self-chat.js'
 import { createProfiles, attachProfiles, observeProfile } from '#services/profiles.js'
 import { createContactOrder, orderHomeContacts } from '#services/contact-order.js'
 import { createContactOrderCache } from '#services/contact-order-cache.js'
-import { contactName, profileName } from '#helpers/profile-presentation.js'
+import { contactName, encodeNpub, profileName } from '#helpers/profile-presentation.js'
 import avatarCache from '#services/avatar-cache.js'
 import { createAvatars, attachAvatars } from '#services/avatars.js'
 import { hasContentKeyMethods, isAccountAvailable } from '#helpers/account-availability.js'
@@ -23,23 +22,31 @@ import { dynamicContentKeySigner } from '#services/messenger-signer.js'
 import { createConversationOrder } from '#services/conversation-order.js'
 import { latestConversationMessage } from '#helpers/conversation-preview.js'
 
+const demoPeopleById = new Map(demoPeople.map(person => [person.id, person]))
+
 export function useAccount () {
   return useGlobalStore('zillion-account', () => ({
     pubkey$: null, profile$: null, messages$: [], error$: null, ready$: false, historyLoaded$: false, historyState$: 'loading',
     retry$: 0, older$: { loading: false, error: null, hasOlder: false }, newer$: { loading: false, error: null, hasNewer: false },
     // Inner events resolved from kind-9 references, keyed by event id.
     outbox$: [], references$: {}, directory$: {}, avatarStates$: {}, contacts$: [], contactsOwner$: null, selfPinned$: false, contactOrder$: { ids: [], alphabetical: false }, contactsState$: 'loading', conversations$: {}, summaries$: {}, conversationOrder$: { ids: [], live: false }, readAnchors$: {}, unread$: {}, signerState$: null, recovery$: 0,
+    contactsByPubkey$ () {
+      const map = {}
+      for (const contact of this.contacts$()) map[contact.pubkey] = contact
+      return map
+    },
     people$ () {
       return [...this.contacts$().map(contact => this.personFor(contact.pubkey)), ...demoPeople]
     },
     personFor (id) {
       if (id === 'user' || id === this.pubkey$()) return this.person$()
-      const fixture = demoPeople.find(person => person.id === id)
+      const fixture = demoPeopleById.get(id)
       if (fixture) return fixture
       if (!/^[0-9a-f]{64}$/.test(id || '')) return null
       const profile = this.directory$()[id] || {}
-      const contact = this.contacts$().find(contact => contact.pubkey === id)
-      const npub = npubEncode(id)
+      const contactsByPubkey = this.contactsByPubkey$()
+      const contact = Object.hasOwn(contactsByPubkey, id) ? contactsByPubkey[id] : undefined
+      const npub = encodeNpub(id)
       const name = contactName(profile, contact?.petname, npub)
       return { id, pubkey: id, profile, npub, nip05: profile.nip05 || '', name, shortName: name, saved: !!contact, pinned: !!contact?.pinned, unread: this.unread$()[id] ?? 0 }
     },
@@ -440,7 +447,7 @@ function useInitProfiles (account) {
     const order = createContactOrder({
       initialReady: pubkey => retained.get(pubkey)?.initialReady,
       localReady: pubkey => pubkey === owner ? own.localReady : retained.get(pubkey)?.localReady,
-      nameFor: (pubkey, profile, contact) => pubkey === owner ? profileName(profile) : contactName(profile, contact?.petname, npubEncode(pubkey)),
+      nameFor: (pubkey, profile, contact) => pubkey === owner ? profileName(profile) : contactName(profile, contact?.petname, encodeNpub(pubkey)),
       self: { id: 'user', pubkey: owner },
       onChange: state => {
         if (runtime.order !== order) return

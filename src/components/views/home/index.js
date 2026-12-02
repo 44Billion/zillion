@@ -29,24 +29,53 @@ f('z-home', ({ h }) => {
     },
     conversations$ () {
       const self = account.person$()
-      const rows = demoEnabled ? data.conversations : [{ id: 'user', contactId: 'user', unread: 0 }, ...account.people$().filter(person => person.saved).map(person => ({ id: person.id, contactId: person.id, unread: 0 }))]
-      const conversations = rows.flatMap(conversation => {
-        const person = account.personFor(conversation.contactId)
-        if (demoEnabled && !person.self) return [{ ...conversation, contact: person }]
-        const summary = account.summaries$()[person.pubkey]
-        const chat = person.self ? { messages: account.messages$(), references: account.references$() } : account.conversations$()[person.pubkey]
+      if (demoEnabled) {
+        const conversations = data.conversations.flatMap(conversation => {
+          const person = account.personFor(conversation.contactId)
+          if (!person.self) return [{ ...conversation, contact: person }]
+          const summary = account.summaries$()[person.pubkey]
+          const chat = { messages: account.messages$(), references: account.references$() }
+          const latest = latestConversationMessage(summary, chat.messages)
+          const date = latest ? new Date(latest.created_at * 1000) : null
+          return [{
+            ...conversation, contact: self, real: true, unread: conversation.unread ?? 0,
+            message: conversationPreview(latest, { ...summary?.references, ...chat.references }, t),
+            lastMessageAt: date?.toISOString() ?? '',
+            timeLabel: date?.toLocaleTimeString(i18n.getLocale(), { hour: '2-digit', minute: '2-digit' }) ?? ''
+          }]
+        })
+        return orderHomeConversations(conversations, { live: true })
+      }
+      const summaries = account.summaries$()
+      const chats = account.conversations$()
+      const unread = account.unread$()
+      const selfSummary = summaries[self.pubkey]
+      const selfChat = { messages: account.messages$(), references: account.references$() }
+      const selfLatest = latestConversationMessage(selfSummary, selfChat.messages)
+      const selfDate = selfLatest ? new Date(selfLatest.created_at * 1000) : null
+      const conversations = [{
+        id: 'user', contactId: 'user', contact: self, real: true, unread: 0,
+        message: conversationPreview(selfLatest, { ...selfSummary?.references, ...selfChat.references }, t),
+        lastMessageAt: selfDate?.toISOString() ?? '',
+        timeLabel: selfDate?.toLocaleTimeString(i18n.getLocale(), { hour: '2-digit', minute: '2-digit' }) ?? ''
+      }]
+      for (const contact of account.contacts$()) {
+        const pubkey = contact.pubkey
+        const summary = summaries[pubkey]
+        const chat = chats[pubkey]
         const latest = latestConversationMessage(summary, chat?.messages)
-        if (!latest && !person.self) return []
-        const date = latest ? new Date(latest.created_at * 1000) : null
-        return [{
-          ...conversation, contact: person.self ? self : person, real: true,
-          unread: demoEnabled ? conversation.unread ?? 0 : person.self ? 0 : (account.unread$()[person.pubkey] ?? 0),
+        if (!latest) continue
+        const person = account.personFor(pubkey)
+        const date = new Date(latest.created_at * 1000)
+        conversations.push({
+          id: pubkey, contactId: pubkey, contact: person, real: true,
+          unread: unread[pubkey] ?? 0,
           message: conversationPreview(latest, { ...summary?.references, ...chat?.references }, t),
-          lastMessageAt: date?.toISOString() ?? '',
-          timeLabel: date?.toLocaleTimeString(i18n.getLocale(), { hour: '2-digit', minute: '2-digit' }) ?? ''
-        }]
-      })
-      return orderHomeConversations(conversations, demoEnabled ? { live: true } : account.conversationOrder$())
+          lastMessageAt: date.toISOString(),
+          timeLabel: date.toLocaleTimeString(i18n.getLocale(), { hour: '2-digit', minute: '2-digit' })
+        })
+      }
+      return orderHomeConversations(conversations, account.conversationOrder$())
     }
   }))
   useHeaderCollapse(view)
