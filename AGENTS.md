@@ -466,8 +466,11 @@ foundations, and build/publishing tooling. Do not describe planned features as a
   repairs duplicates through the store's local CRDT tombstones.
 - `src/services/read-state.js` owns anchor persistence, the debounced write
   (flush on route exit, `pagehide` and hidden documents) and the capped unread
-  counter. `useInitReadState` in `use-account.js` keeps one subscription per
-  contact and exposes the counts as `account.unread$`; `useInitChatReadState`
+  counter. `useInitReadState` in `use-account.js` subscribes only to contacts
+  with a known conversation (`selectReadStatePeers`: summary event, active
+  conversation state, or opened chat) instead of opening read-anchor
+  subscriptions for empty contacts on boot, and exposes the counts as
+  `account.unread$`; `useInitChatReadState`
   owns the 50%-for-2s dwell rule and the immediate read of confirmed outgoing
   messages. The anchor update must never break the UI when storage or
   permissions fail.
@@ -733,7 +736,13 @@ needed; empty folders mark the initial structure.
 ## Conversation list snapshots
 
 - `conversation-summaries.js` owns one `initial: true, limit: 1` kind-9 local
-  subscription per self/saved-contact context, with four shared workers. Resolve
+  subscription per self/saved-contact context, with four shared workers. When
+  the initial subscription reaches `eose` with no event and no pre-`eose`
+  invalidation, emit `event: null` without issuing a redundant `eventStore.query`.
+  Prioritize self chat and cached conversations ahead of cold contacts across
+  both open and refresh work, and pre-warm uncached `dm:<peer>` contexts in
+  bounded waves (up to 64 peers after priority peers) so the launcher can
+  coalesce concurrent `obfuscate` calls. Resolve
   only that newest timestamp's ties in pages of 16, using the same inner-event
   comparator as the chat; encrypted wrapper IDs cannot decide the last bubble.
   Do not preload full histories to populate or sort the home list.

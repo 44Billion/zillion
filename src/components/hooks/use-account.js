@@ -5,7 +5,7 @@ import { createConversationSummaries } from '#services/conversation-summaries.js
 import { createHomeStartup } from '#services/home-startup.js'
 import { createContacts } from '#services/contacts.js'
 import { createPrivateChats } from '#services/private-chats.js'
-import { createReadState, createUnreadCounter } from '#services/read-state.js'
+import { createReadState, createUnreadCounter, selectReadStatePeers } from '#services/read-state.js'
 import { privateChatDiagnostic } from '#services/private-chat-diagnostics.js'
 import { demoPeople, demoEnabled } from '#services/demo.js'
 import { npubEncode } from 'libp2r2p/nip19'
@@ -65,7 +65,7 @@ export function useInitAccount () {
   useInitConversationSummaries(account)
   useInitPrivateChats(account, queue)
   useInitConversationOrder(account)
-  useInitReadState(account)
+  useInitReadState(account, queue)
   const runtime = useMemo(() => ({ chat: null, opened: false }))
   useInitConversationPrefetch(account, queue, runtime)
   account.openSelfConversation = () => {
@@ -227,10 +227,11 @@ function useInitConversationOrder (account) {
   })
 }
 
-// Read anchors are account-scoped: one subscription per known peer feeds both
-// the home badges and the anchored chat opens. Counts cap at the badge limit.
-function useInitReadState (account) {
-  const runtime = useMemo(() => ({ reads: null, counter: null, counts: new Map(), queue: null, version: 0 }))
+// Read anchors are account-scoped: one subscription per contact with a known
+// conversation feeds both the home badges and the anchored chat opens. Counts
+// cap at the badge limit.
+function useInitReadState (account, queue) {
+  const runtime = useMemo(() => ({ reads: null, counter: null, counts: new Map(), queue: null, version: 0, peersKey: null }))
   account.ensureReadAnchor = peer => runtime.reads?.ensure(peer) ?? Promise.resolve(false)
   account.readAnchor = peer => runtime.reads?.anchor(peer) ?? null
   account.advanceReadAnchor = (peer, anchor) => runtime.reads?.advance(peer, anchor)
@@ -239,6 +240,7 @@ function useInitReadState (account) {
     const owner = track(() => account.pubkey$())
     if (!owner || demoEnabled) return
     runtime.version++
+    runtime.peersKey = null
     const reads = createReadState({
       pubkey: owner, signer: window.nostr, eventStore: window.napp.eventStore,
       onChange: (peer, anchor) => account.readAnchors$(previous => ({ ...previous, [peer]: anchor })),
@@ -250,17 +252,24 @@ function useInitReadState (account) {
     runtime.counts = new Map()
     cleanup(() => {
       runtime.version++
+      runtime.peersKey = null
       runtime.reads = null; runtime.counter = null; runtime.queue = null; runtime.counts = new Map()
       account.readAnchors$({}); account.unread$({})
       reads.close()
     })
   })
   useTask(({ track }) => {
-    const [owner, contacts] = track(() => [account.pubkey$(), account.contacts$()])
+    const [owner, contacts, summaries, conversations, recovery] = track(() => [
+      account.pubkey$(), account.contacts$(), account.summaries$(), account.conversations$(), account.recovery$()
+    ])
     if (!owner || !runtime.reads) return
+    const peers = selectReadStatePeers({ owner, contacts, summaries, conversations, opened: queue?.opened })
+    const key = `${recovery}|${[...peers].sort().join(',')}`
+    if (runtime.peersKey === key) return
+    runtime.peersKey = key
     const reads = runtime.reads
     account.deferHomeStartup('read-anchors', () => {
-      if (runtime.reads === reads) return reads.setPeers(contacts.map(contact => contact.pubkey))
+      if (runtime.reads === reads) return reads.setPeers(peers)
     })
   })
   useTask(({ track }) => {

@@ -603,3 +603,87 @@ test('recovery adopts prepared cache only for the newly confirmed contact set', 
   assert.equal(f.records.has(other), false)
   assert.ok(f.records.get(peer).event)
 })
+
+test('empty initial subscriptions emit null without issuing redundant eventStore queries', async t => {
+  const emptyPeers = Array.from({ length: 12 }, (_, index) => (index + 1).toString(16).padStart(64, '0'))
+  const f = fixture(t, [])
+  await f.summaries.setPeers(emptyPeers)
+  assert.equal(f.queries.length, 0, 'empty initial eose never issues fallback limit:1 queries')
+  assert.equal(f.records.get(owner).event, null)
+  assert.equal(f.records.get(owner).state, 'loaded')
+  for (const contact of emptyPeers) {
+    assert.equal(f.records.get(contact).event, null)
+    assert.equal(f.records.get(contact).state, 'loaded')
+  }
+  // A subsequent live message still queries and updates the conversation.
+  f.add(copy(inner('First live message', 100, emptyPeers[0]), emptyPeers[0]))
+  await until(() => f.records.get(emptyPeers[0])?.event?.content === 'First live message')
+  assert.ok(f.queries.length > 0)
+})
+
+test('pre-eose invalidation still performs an authoritative query on empty eose', async t => {
+  const f = fixture(t, [])
+  const releaseEose = Promise.withResolvers()
+  const subscribed = Promise.withResolvers()
+  t.after(() => releaseEose.resolve())
+  const subscribe = f.eventStore.subscribe
+  f.eventStore.subscribe = (filter, options) => {
+    const stream = subscribe(filter, options)
+    if (!options?.initial || !filter['#c']?.includes(`dm:${peer}`)) return stream
+    subscribed.resolve()
+    return {
+      [Symbol.asyncIterator] () { return this },
+      async next () { await releaseEose.promise; return stream.next() },
+      return: () => stream.return()
+    }
+  }
+  const reading = f.summaries.setPeers([peer])
+  await subscribed.promise
+  // Invalidate peer context before its initial eose arrives and insert a message.
+  const late = inner('Arrived before eose', 100, peer)
+  f.events.set(copy(late, peer).id, copy(late, peer))
+  f.add(copy({ kind: 5, pubkey: peer, created_at: 101, tags: [['k', '9']], content: '' }, peer))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  releaseEose.resolve()
+  await reading
+  assert.equal(f.records.get(peer).event?.content, 'Arrived before eose')
+  assert.ok(f.queries.some(filter => filter['#c']?.includes(`dm:${peer}`)))
+})
+
+test('self chat and cached conversations are prioritized ahead of cold contacts and warm contexts in waves', async t => {
+  const coldPeers = Array.from({ length: 70 }, (_, index) => (index + 10).toString(16).padStart(64, 'a'))
+  const cachedPeer = coldPeers[60]
+  const cachedMsg = inner('Cached chat', 100, cachedPeer)
+  const selfMsg = inner('Self note', 200, owner)
+  const cachedWrapper = copy(cachedMsg, cachedPeer)
+  const selfWrapper = copy(selfMsg, owner)
+  const snapshot = {
+    peer: cachedPeer, context: `dm:${cachedPeer}`, event: identified(cachedMsg),
+    copies: [{ id: cachedWrapper.id, created_at: 100 }], references: {}, sources: {}
+  }
+  const cache = { read: async () => [snapshot], write: async () => {}, close: async () => {} }
+  const openOrder = []
+  const obfuscateCalls = []
+  const f = fixture(t, [cachedWrapper, selfWrapper], { cache })
+  const originalSubscribe = f.eventStore.subscribe
+  f.eventStore.subscribe = (filter, options) => {
+    if (options?.initial && filter['#c']?.[0]) openOrder.push(filter['#c'][0])
+    return originalSubscribe(filter, options)
+  }
+  const originalObfuscate = f.signer.obfuscate
+  f.signer.obfuscate = async (...args) => {
+    obfuscateCalls.push(args[0])
+    return originalObfuscate(...args)
+  }
+  await f.summaries.setPeers(coldPeers)
+  assert.deepEqual(
+    new Set(openOrder.slice(0, 2)),
+    new Set([`dm:${owner}`, `dm:${cachedPeer}`]),
+    'self chat and cached conversations open ahead of cold contacts'
+  )
+  assert.equal(obfuscateCalls[0], `dm:${owner}`, 'self context warms first')
+  assert.ok(!obfuscateCalls.includes(`dm:${cachedPeer}`), 'cached peer reuses its stored context')
+  assert.equal(new Set(obfuscateCalls).size, obfuscateCalls.length, 'each uncached peer obfuscates once')
+  assert.equal(f.records.get(owner).event?.content, 'Self note')
+  assert.equal(f.records.get(cachedPeer).event?.content, 'Cached chat')
+})

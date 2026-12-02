@@ -6,11 +6,14 @@ import { compareChatMessages } from '#helpers/conversation-preview.js'
 import { createConversationSummaryCache } from './conversation-summary-cache.js'
 import { getHomeCacheTimeout } from '#helpers/home-cache.js'
 
+const CONTEXT_WARM_BATCH_SIZE = 64
+
 // The list owns one latest-message snapshot per known conversation, independent
 // of the paged histories opened by chat routes. No media bytes are requested.
 export function createConversationSummaries ({ pubkey, signer, eventStore, onChange, onRestore, onError = () => {}, cache = globalThis.indexedDB ? createConversationSummaryCache({ owner: pubkey, signer }) : null, cacheTimeout = getHomeCacheTimeout() }) {
   const entries = new Map()
   const records = new Map()
+  const contextPromises = new Map()
   const workers = createChatWorkers(4)
   let changes
   let closed = false
@@ -19,12 +22,47 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
   let bootstrapFailed = false
   let cacheValues
   let cacheGeneration = 0
+  let warmGeneration = 0
   let saveTimer
   let saving
   let dirty = false
   let hadProjection = false
   const projection = new Map()
   const active = entry => !closed && entries.get(entry.peer) === entry
+  const peerPriority = peer => peer === pubkey ? 2 : (records.get(peer)?.event ? 1 : 0)
+  function contextFor (peer) {
+    const cached = records.get(peer)?.context
+    if (cached) return Promise.resolve(cached)
+    let pending = contextPromises.get(peer)
+    if (!pending) {
+      let result
+      try { result = Promise.resolve(signer.obfuscate(`dm:${peer}`, String(PERSONAL_COPY), '')) } catch (error) { result = Promise.reject(error) }
+      pending = result.catch(error => {
+        if (contextPromises.get(peer) === pending) contextPromises.delete(peer)
+        throw error
+      })
+      contextPromises.set(peer, pending)
+    }
+    return pending
+  }
+  async function warmContexts (peers, generation) {
+    const uncached = peers.filter(peer => entries.has(peer) && !records.get(peer)?.context && !contextPromises.has(peer))
+    if (!uncached.length) return
+    const priority = []
+    const rest = []
+    for (const peer of uncached) (peerPriority(peer) > 0 ? priority : rest).push(peer)
+    if (priority.length) {
+      const settled = await Promise.allSettled(priority.map(peer => contextFor(peer)))
+      if (closed || generation !== warmGeneration || settled.some(item => item.status === 'rejected')) return
+    }
+    for (let offset = 0; offset < rest.length; offset += CONTEXT_WARM_BATCH_SIZE) {
+      if (closed || generation !== warmGeneration) return
+      const wave = rest.slice(offset, offset + CONTEXT_WARM_BATCH_SIZE).filter(peer => entries.has(peer) && !records.get(peer)?.context && !contextPromises.has(peer))
+      if (!wave.length) continue
+      const settled = await Promise.allSettled(wave.map(peer => contextFor(peer)))
+      if (settled.some(item => item.status === 'rejected')) return
+    }
+  }
   const emit = (entry, value) => {
     if (!active(entry)) return
     const record = { ...records.get(entry.peer), ...value }
@@ -88,6 +126,7 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
   }
   function suspend () {
     cacheGeneration++
+    warmGeneration++
     clearTimeout(bootstrap?.timer)
     bootstrap?.ready.resolve()
     bootstrap = null; cacheValues = null; wanted = null
@@ -132,7 +171,8 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
       emit(entry, { event: null, copies: [], references: {}, sources: {}, verified: false })
     }
   }
-  async function latest (entry, first, current) {
+  async function latest (entry, first, current, { skipInitialRead = false } = {}) {
+    if (!first && skipInitialRead) return null
     const read = filter => eventStore.query({ ...entry.filter, ...filter })
     let wrapper = first || (await read({ limit: 1 })).results[0]
     while (wrapper && current()) {
@@ -162,29 +202,40 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
     }
     return null
   }
-  function refresh (entry, first) {
+  function refresh (entry, first, { skipInitialRead = false } = {}) {
     entry.revision++
     entry.dirty = true
     entry.first = first
+    entry.skipInitialRead = skipInitialRead
     if (entry.work) return entry.work
     entry.work = workers(async () => {
       while (active(entry) && entry.dirty) {
         entry.dirty = false
+        const initialFirst = entry.first
+        const initialEmpty = entry.skipInitialRead
+        entry.first = undefined
+        entry.skipInitialRead = false
         const revision = entry.revision
         const current = () => active(entry) && entry.revision === revision
         try {
-          const { event = null, copies = [] } = await latest(entry, entry.first, current) || {}
+          const { event = null, copies = [] } = await latest(entry, initialFirst, current, { skipInitialRead: initialEmpty }) || {}
           if (!current()) continue
           entry.admitted.clear()
           for (const copy of copies) entry.admitted.set(copy.id, event)
           const references = {}
           const sources = {}
+          if (!event) {
+            entry.references = references; entry.sources = sources
+            emit(entry, { event: null, copies: [], references, sources, verified: true, messageReady: true, state: 'loaded' })
+            projection.delete(entry.peer)
+            scheduleSave()
+            continue
+          }
           // The event and timestamp are already authoritative. Publish them
           // before slower quote/file metadata; the preview has semantic fallbacks.
           const reusable = event?.id === records.get(entry.peer)?.event?.id
           emit(entry, { event, copies, references: reusable ? entry.references : {}, sources: reusable ? entry.sources : {}, verified: true, messageReady: true, state: 'loading' })
-          if (event) projection.set(entry.peer, { context: entry.context, event, copies, references: reusable ? entry.references : {}, sources: reusable ? entry.sources : {} })
-          else projection.delete(entry.peer)
+          projection.set(entry.peer, { context: entry.context, event, copies, references: reusable ? entry.references : {}, sources: reusable ? entry.sources : {} })
           scheduleSave()
           // Point lookups only, with the same personal-copy admission as chat.
           const reader = createChatReferences({ pubkey, signer, eventStore, context: `dm:${entry.peer}` })
@@ -199,15 +250,18 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
           if (current()) {
             entry.references = references; entry.sources = sources
             emit(entry, { event, copies, references, sources, verified: true, messageReady: true, state: 'loaded' })
-            if (event) projection.set(entry.peer, { context: entry.context, event, copies, references, sources })
-            else projection.delete(entry.peer)
+            projection.set(entry.peer, { context: entry.context, event, copies, references, sources })
             scheduleSave()
           }
         } catch (error) {
           if (current()) { emit(entry, { state: 'unavailable' }); onError(error) }
         }
       }
-    }).finally(() => { entry.work = null; if (active(entry) && entry.dirty) refresh(entry, entry.first); else entry.ready.resolve() })
+    }, () => peerPriority(entry.peer)).finally(() => {
+      entry.work = null
+      if (active(entry) && entry.dirty) refresh(entry, entry.first, { skipInitialRead: entry.skipInitialRead })
+      else entry.ready.resolve()
+    })
     return entry.work
   }
   function watchChanges () {
@@ -232,7 +286,7 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
     entries.set(peer, entry)
     emit(entry, { state: records.get(peer)?.event ? 'cached' : 'loading', messageReady: false })
     workers(async () => {
-      entry.context = records.get(peer)?.context || await signer.obfuscate(`dm:${peer}`, String(PERSONAL_COPY), '')
+      entry.context = await contextFor(peer)
       if (!active(entry)) return
       entry.filter = { kinds: [PERSONAL_COPY], authors: [pubkey], '#k': ['9'], '#c': [entry.context], '#v': ['0', '1'] }
       const stream = entry.stream = eventStore.subscribe({ ...entry.filter, limit: 1 }, { initial: true })
@@ -244,7 +298,10 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
           if (item.type === 'eose') {
             await admission
             if (!active(entry)) return
-            entry.initial = true; refresh(entry, entry.invalidated ? undefined : first)
+            entry.initial = true
+            const invalidated = entry.invalidated
+            entry.invalidated = false
+            refresh(entry, invalidated ? undefined : first, { skipInitialRead: !first && !invalidated })
           }
           if (item.type !== 'event') continue
           if (!entry.initial) first = item.event
@@ -252,11 +309,12 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
         }
         if (active(entry)) throw new Error('CONVERSATION_SUMMARY_CLOSED')
       })().catch(error => { if (active(entry)) { emit(entry, { state: 'unavailable' }); entry.ready.resolve(); onError(error) } })
-    }).catch(error => { if (active(entry)) { emit(entry, { state: 'unavailable' }); entry.ready.resolve(); onError(error) } })
+    }, () => peerPriority(peer)).catch(error => { if (active(entry)) { emit(entry, { state: 'unavailable' }); entry.ready.resolve(); onError(error) } })
     return entry
   }
   function stop (entry) {
     entries.delete(entry.peer)
+    contextPromises.delete(entry.peer)
     entry.stream?.return().catch(() => {})
     entry.ready.resolve()
   }
@@ -272,7 +330,9 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
     watchChanges()
     for (const [peer, entry] of entries) if (!wanted.has(peer)) { stop(entry); records.delete(peer); projection.delete(peer); onChange(peer, null); scheduleSave() }
     for (const peer of records.keys()) if (!wanted.has(peer)) { records.delete(peer); projection.delete(peer); onChange(peer, null) }
-    for (const peer of wanted) if (!entries.has(peer)) open(peer)
+    const missing = [...wanted].filter(peer => !entries.has(peer)).sort((a, b) => peerPriority(b) - peerPriority(a))
+    for (const peer of missing) open(peer)
+    if (missing.length) warmContexts(missing, ++warmGeneration)
     return Promise.all([...entries.values()].map(entry => entry.ready.promise))
   }
   return {
@@ -282,6 +342,8 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
     flush,
     recover (peers = [...entries.keys()]) {
       if (closed) return Promise.resolve()
+      warmGeneration++
+      contextPromises.clear()
       for (const entry of entries.values()) stop(entry)
       changes?.return().catch(() => {}); changes = null
       if (bootstrapFailed) { bootstrap = null; cacheValues = null }
@@ -289,6 +351,7 @@ export function createConversationSummaries ({ pubkey, signer, eventStore, onCha
     },
     async close () {
       closed = true; suspend(); clearTimeout(saveTimer)
+      contextPromises.clear()
       for (const entry of entries.values()) stop(entry)
       changes?.return().catch(() => {}); changes = null; records.clear()
       await flush()

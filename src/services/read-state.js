@@ -16,6 +16,22 @@ const HEX64_RE = /^[0-9a-f]{64}$/i
 
 export const readStateDtag = peer => `${READ_STATE_DTAG_PREFIX}${peer}`
 
+// Read-anchor subscriptions are needed only for contacts that already have a
+// known conversation (summary, active chat state, or opened chat). Empty
+// contacts stay unsubscribed until a message arrives or the chat is opened.
+export function selectReadStatePeers ({ owner, contacts = [], summaries = {}, conversations = {}, opened = null } = {}) {
+  const peers = []
+  const seen = new Set()
+  for (const contact of contacts) {
+    const peer = typeof contact === 'string' ? contact : contact?.pubkey
+    if (!peer || peer === owner || seen.has(peer) || !HEX64_RE.test(peer)) continue
+    if (!summaries?.[peer]?.event && !conversations?.[peer] && !opened?.has?.(peer)) continue
+    seen.add(peer)
+    peers.push(peer)
+  }
+  return peers
+}
+
 export function sameReadAnchor (a, b) {
   if (!a || !b) return a === b
   return a.id === b.id && a.created_at === b.created_at

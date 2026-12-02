@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { finalizeEvent } from 'libp2r2p/event'
 import { generateSecretKey } from 'libp2r2p/key'
 import { PERSONAL_COPY } from 'libp2r2p/kind'
-import { createReadState, createUnreadCounter, createOutgoingReads, parseReadAnchors, chooseReadAnchor } from '#services/read-state.js'
+import { createReadState, createUnreadCounter, createOutgoingReads, parseReadAnchors, chooseReadAnchor, selectReadStatePeers } from '#services/read-state.js'
 
 const tick = (ms = 5) => new Promise(resolve => setTimeout(resolve, ms))
 const until = async predicate => {
@@ -262,4 +262,46 @@ test('outgoing messages advance as soon as this session sees their publication c
   const failed = { id: 'd'.repeat(64), created_at: 20, outgoing: true, status: 'error' }
   assert.deepEqual(outgoing.published([failed]), [], 'a failed publication never advances')
   assert.deepEqual(outgoing.published([{ ...failed, status: 'saved' }]), [{ id: failed.id, created_at: 20 }], 'a retry counts once published')
+})
+
+test('selectReadStatePeers subscribes only to contacts with a known or opened conversation', () => {
+  const owner = hex('1')
+  const withSummary = hex('2')
+  const emptyContact = hex('3')
+  const activeChat = hex('4')
+  const openedOnly = hex('5')
+  const removedContact = hex('6')
+  const contacts = [
+    { pubkey: owner },
+    { pubkey: withSummary },
+    { pubkey: emptyContact },
+    { pubkey: activeChat },
+    { pubkey: openedOnly }
+  ]
+  const summaries = {
+    [owner]: { event: { id: hex('a'), created_at: 10 } },
+    [withSummary]: { event: { id: hex('b'), created_at: 20 } },
+    [emptyContact]: { event: null },
+    [removedContact]: { event: { id: hex('c'), created_at: 30 } }
+  }
+  const conversations = {
+    [activeChat]: { messages: [] },
+    [removedContact]: { messages: [] }
+  }
+  const opened = new Set([openedOnly, removedContact])
+  assert.deepEqual(
+    selectReadStatePeers({ owner, contacts, summaries, conversations, opened }),
+    [withSummary, activeChat, openedOnly]
+  )
+  // Once a previously empty contact receives a message summary, it is included.
+  summaries[emptyContact] = { event: { id: hex('d'), created_at: 40 } }
+  assert.deepEqual(
+    selectReadStatePeers({ owner, contacts, summaries, conversations, opened }),
+    [withSummary, emptyContact, activeChat, openedOnly]
+  )
+  // Removing a contact drops it even if its summary or opened state was still present.
+  assert.deepEqual(
+    selectReadStatePeers({ owner, contacts: [{ pubkey: withSummary }], summaries, conversations, opened }),
+    [withSummary]
+  )
 })
