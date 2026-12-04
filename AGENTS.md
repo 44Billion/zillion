@@ -1777,6 +1777,9 @@ Restore the method on teardown; do not replace signer or storage providers.
   miss in an unsaturated response as final for that snapshot. Split only missing
   authors when a response saturates. Local profile batching must not serialize
   remote refreshes or change `ready`, `initialReady` and `localReady` semantics.
+  Remote admission prioritizes entries without a resolved local profile ahead of
+  background refreshes for locally cached peers so missing contacts do not stall
+  initial ordering behind cached refreshes.
 - `profiles.js` exposes `initialReady` separately from ordinary `ready`: memory
   or valid local metadata resolves it before remote refresh; the first query
   outcome/offline also resolves it regardless of success or usable name. Reuse

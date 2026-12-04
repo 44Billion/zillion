@@ -110,6 +110,33 @@ test('network has four shared slots while cached profiles do not wait for them',
   await flush()
 })
 
+test('prioritizes missing local profiles ahead of background refreshes of cached profiles', async t => {
+  const gates = []
+  const f = fixture(t, {
+    local: peers.slice(0, 5).map((_, index) => event(index, { name: `Cached ${index}` })),
+    query: pubkey => {
+      const gate = Promise.withResolvers(); gates.push({ gate, pubkey }); return gate.promise
+    }
+  })
+  // Retain 5 locally cached peers first, then 2 peers missing locally.
+  for (const peer of peers.slice(0, 7)) f.service.retain(peer)
+  await flush()
+  assert.equal(f.calls.length, 4)
+  assert.deepEqual(
+    f.calls.slice(0, 2).map(call => call.pubkey),
+    [peers[5], peers[6]],
+    'missing profiles jump ahead of background refreshes for already-cached peers'
+  )
+  assert.deepEqual(
+    f.calls.slice(2, 4).map(call => call.pubkey),
+    [peers[0], peers[1]],
+    'remaining slots still serve cached refreshes in FIFO order'
+  )
+  f.service.close()
+  for (const { gate, pubkey } of gates) gate.resolve(response(pubkey))
+  await flush()
+})
+
 test('transient retries recover and consumers cannot bypass absolute relay cooldown', async t => {
   const f = fixture(t, {
     query: (pubkey, options, state) => state.calls.length === 1

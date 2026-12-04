@@ -82,7 +82,14 @@ export function createProfiles ({ owner, eventStore, onProfile = () => {}, onErr
         return
       }
       if (lifetime.signal.aborted) return
-      for (const entry of pending) {
+      const ready = [...entries.values()].filter(entry => interested(entry) && entry.localDone && !entry.controller && entry.state === 'pending' && entry.read.nextAt <= now())
+      // Resolve missing local profiles before background refreshes of cached ones
+      // so initial contact ordering and avatars are not starved behind cached peers.
+      const prioritized = [
+        ...ready.filter(entry => !entry.profile),
+        ...ready.filter(entry => entry.profile)
+      ]
+      for (const entry of prioritized) {
         if (active >= 4) break
         if (!interested(entry) || entry.controller || entry.state !== 'pending' || entry.read.nextAt > now()) continue
         const controller = new AbortController()
